@@ -15,6 +15,7 @@ class Question(models.Model):
         default=QuestionType.SINGLE,
     )
     created_at = models.DateTimeField(auto_now_add=True)
+    is_published = models.BooleanField(default=False)
 
     def __str__(self):
         return self.text[:80]
@@ -42,3 +43,19 @@ class Choice(models.Model):
 
     def __str__(self):
         return f'{self.position}. {self.text[:80]}'
+
+
+class QuestionVerification(models.Model):
+    class Status(models.TextChoices):
+        PASS = 'PASS', 'PASS'
+        REVIEW = 'REVIEW', 'REVIEW'
+        FAIL = 'FAIL', 'FAIL'
+
+    question = models.ForeignKey(
+        Question,
+        on_delete=models.CASCADE,
+        related_name='verifications',
+    )
+    status = models.CharField(max_length=6, choices=Status.choices)
+    failure_reason = models.TextField(blank=True)
+    verified_at = models.DateTimeField(auto_now_add=True)

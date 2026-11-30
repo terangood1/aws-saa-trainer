@@ -10,7 +10,7 @@ QUESTION_ORDER = ('-created_at', '-pk')
 
 
 def question_list(request):
-    questions = Question.objects.only('text', 'question_type', 'created_at').order_by(
+    questions = Question.objects.filter(is_published=True).only('text', 'question_type', 'created_at').order_by(
         *QUESTION_ORDER
     )
     return render(request, 'questions/question_list.html', {'questions': questions})
@@ -18,8 +18,9 @@ def question_list(request):
 
 @require_http_methods(['GET', 'HEAD', 'POST'])
 def question_detail(request, pk):
+    published_questions = Question.objects.filter(is_published=True)
     question = get_object_or_404(
-        Question.objects.only('text', 'question_type', 'created_at'), pk=pk
+        published_questions.only('text', 'question_type', 'created_at'), pk=pk
     )
     ordered_choices = list(question.choices.order_by('position').values('id', 'text', 'is_correct'))
     choices = [{'id': choice['id'], 'text': choice['text']} for choice in ordered_choices]
@@ -40,7 +41,7 @@ def question_detail(request, pk):
             created_at=question.created_at, pk__lt=question.pk
         )
         next_question_id = (
-            Question.objects.filter(following).order_by(*QUESTION_ORDER)
+            published_questions.filter(following).order_by(*QUESTION_ORDER)
             .values_list('pk', flat=True).first()
         )
         return render(request, 'questions/question_result.html', {
@@ -54,7 +55,7 @@ def question_detail(request, pk):
     preceding = Q(created_at__gt=question.created_at) | Q(
         created_at=question.created_at, pk__gt=question.pk
     )
-    progress = Question.objects.aggregate(total=Count('pk'), preceding=Count('pk', filter=preceding))
+    progress = published_questions.aggregate(total=Count('pk'), preceding=Count('pk', filter=preceding))
     return render(request, 'questions/question_detail.html', {
         'question_text': question.text,
         'choices': choices,

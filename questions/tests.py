@@ -1,18 +1,24 @@
 from datetime import timedelta
 
 from django.core.exceptions import ValidationError
-from django.db import IntegrityError, transaction
-from django.test import TestCase
+from django.db import IntegrityError, connection, transaction
+from django.db.migrations.executor import MigrationExecutor
+from django.test import TestCase, TransactionTestCase
 from django.contrib import admin
 from django.contrib.auth import get_user_model
 from django.urls import reverse
 from django.utils import timezone
 
 from .admin import QuestionAdmin
-from .models import Choice, Question
+from .models import Choice, Question, QuestionVerification
 
 
 class QuestionModelTests(TestCase):
+    def test_new_question_defaults_to_unpublished(self):
+        question = Question.objects.create(text='신규 문제')
+        question.refresh_from_db()
+        self.assertIs(question.is_published, False)
+
     def test_create_question_with_default_single_type(self):
         question = Question.objects.create(
             text='객체 저장에 사용하는 AWS 서비스는 무엇인가요?',
@@ -482,10 +488,12 @@ class QuestionListTests(TestCase):
         cls.single = Question.objects.create(
             text='EC2 인스턴스의 가용성을 높이는 방법은 무엇입니까?',
             explanation='목록에 표시되면 안 되는 해설',
+            is_published=True,
         )
         cls.multiple = Question.objects.create(
             text='S3 데이터 보호를 위해 사용할 수 있는 기능을 고르세요.',
             question_type=Question.QuestionType.MULTIPLE,
+            is_published=True,
         )
         Choice.objects.create(
             question=cls.single,
@@ -506,6 +514,12 @@ class QuestionListTests(TestCase):
         self.assertContains(response, self.multiple.text)
         created = timezone.localtime(self.single.created_at)
         self.assertContains(response, f'{created.year}년 {created.month}월 {created.day}일')
+
+    def test_list_excludes_unpublished_questions(self):
+        hidden = Question.objects.create(text='비공개 문제 본문')
+        response = self.client.get(reverse('questions:list'))
+        self.assertContains(response, self.single.text)
+        self.assertNotContains(response, hidden.text)
 
     def test_questions_are_displayed_newest_first(self):
         Question.objects.filter(pk=self.multiple.pk).update(
@@ -539,11 +553,14 @@ class QuestionListTests(TestCase):
 class QuestionDetailTests(TestCase):
     @classmethod
     def setUpTestData(cls):
-        cls.single = Question.objects.create(text='단일 문제 본문', explanation='비공개 단일 해설')
+        cls.single = Question.objects.create(
+            text='단일 문제 본문', explanation='비공개 단일 해설', is_published=True,
+        )
         cls.multiple = Question.objects.create(
             text='복수 문제 본문',
             explanation='비공개 복수 해설',
             question_type=Question.QuestionType.MULTIPLE,
+            is_published=True,
         )
         Question.objects.filter(pk=cls.multiple.pk).update(created_at=cls.single.created_at)
         for question, positions, correct_count in (
@@ -569,6 +586,31 @@ class QuestionDetailTests(TestCase):
 
     def test_unknown_question_returns_404(self):
         self.assertEqual(self.client.get('/questions/999999/').status_code, 404)
+
+    def test_unpublished_question_returns_404_for_get_and_post(self):
+        Question.objects.filter(pk=self.single.pk).update(is_published=False)
+        correct = self.single.choices.get(position=1)
+        self.assertEqual(self.client.get(self.single_url).status_code, 404)
+        self.assertEqual(self.client.post(self.single_url, {'answers': [correct.pk]}).status_code, 404)
+
+    def test_progress_and_next_question_exclude_unpublished_questions(self):
+        hidden = Question.objects.create(text='공개 문제 사이에 있는 비공개 문제')
+        older = Question.objects.create(text='다음 공개 문제', is_published=True)
+        Question.objects.filter(pk=hidden.pk).update(created_at=self.single.created_at - timedelta(days=1))
+        Question.objects.filter(pk=older.pk).update(created_at=self.single.created_at - timedelta(days=2))
+
+        older_url = reverse('questions:detail', args=[older.pk])
+        self.assertContains(self.client.get(older_url), '3 / 3')
+        correct = self.single.choices.get(position=1)
+        response = self.client.post(self.single_url, {'answers': [correct.pk]})
+        self.assertEqual(response.context['next_question_id'], older.pk)
+        self.assertContains(response, f'href="{older_url}"')
+
+    def test_result_preserves_explanation_line_breaks(self):
+        Question.objects.filter(pk=self.single.pk).update(explanation='정답 해설\n\n오답 분석\n<선택지>')
+        correct = self.single.choices.get(position=1)
+        response = self.client.post(self.single_url, {'answers': [correct.pk]})
+        self.assertContains(response, '정답 해설<br><br>오답 분석<br>&lt;선택지&gt;')
 
     def test_single_renders_four_radios_in_position_order(self):
         response = self.client.get(self.single_url)
@@ -713,7 +755,7 @@ class QuestionDetailTests(TestCase):
                 self.assertContains(response, message, status_code=400)
 
     def test_next_question_link_uses_date_and_id_order(self):
-        older = Question.objects.create(text='더 오래된 문제')
+        older = Question.objects.create(text='더 오래된 문제', is_published=True)
         Question.objects.filter(pk=older.pk).update(created_at=self.single.created_at - timedelta(days=1))
         older_url = reverse('questions:detail', args=[older.pk])
         for question, url, next_url in (
@@ -733,3 +775,84 @@ class QuestionDetailTests(TestCase):
         self.assertContains(response, f'<a class="btn btn-primary px-4" href="{list_url}">문제 목록으로 돌아가기</a>', html=True)
         self.assertNotContains(response, '다음 문제')
         self.assertTemplateUsed(self.client.get(list_url), 'questions/question_list.html')
+
+
+class QuestionVerificationTests(TestCase):
+    def test_question_has_multiple_verifications_and_deletes_them_on_cascade(self):
+        question = Question.objects.create(text='검증 대상')
+        for status, reason in (('PASS', ''), ('REVIEW', '추가 확인'), ('FAIL', '정답 오류')):
+            verification = question.verifications.create(status=status, failure_reason=reason)
+            verification.full_clean()
+            verification.refresh_from_db()
+            self.assertEqual((verification.status, verification.failure_reason), (status, reason))
+            self.assertIsNotNone(verification.verified_at)
+        self.assertEqual(question.verifications.count(), 3)
+        question.refresh_from_db()
+        self.assertFalse(question.is_published)
+        question.delete()
+        self.assertFalse(QuestionVerification.objects.exists())
+
+
+class PublicationAdminTests(TestCase):
+    def setUp(self):
+        self.client.force_login(get_user_model().objects.create_superuser(username='publication-admin'))
+
+    def test_question_admin_displays_and_filters_publication(self):
+        published = Question.objects.create(text='공개 관리자 테스트', is_published=True)
+        hidden = Question.objects.create(text='숨긴 관리자 테스트')
+        list_url = reverse('admin:questions_question_changelist')
+        response = self.client.get(list_url, {'is_published__exact': '1'})
+        self.assertIn('is_published', response.context['cl'].list_display)
+        self.assertContains(response, published.text)
+        self.assertNotContains(response, hidden.text)
+        add_page = self.client.get(reverse('admin:questions_question_add'))
+        self.assertIn('is_published', add_page.context['adminform'].form.fields)
+
+    def test_verification_admin_filters_and_displays_read_only_records(self):
+        question = Question.objects.create(text='검증 대상')
+        question.verifications.create(status='PASS')
+        failure = question.verifications.create(status='FAIL', failure_reason='검증 실패 이유')
+        list_url = reverse('admin:questions_questionverification_changelist')
+        response = self.client.get(list_url, {'status__exact': 'FAIL'})
+        self.assertEqual(list(response.context['cl'].result_list), [failure])
+        self.assertContains(response, 'verified_at')
+        change_url = reverse('admin:questions_questionverification_change', args=[failure.pk])
+        response = self.client.get(change_url)
+        self.assertContains(response, failure.failure_reason)
+        self.assertEqual(
+            tuple(response.context['adminform'].readonly_fields),
+            ('question', 'status', 'failure_reason', 'verified_at'),
+        )
+        add_url = reverse('admin:questions_questionverification_add')
+        delete_url = reverse('admin:questions_questionverification_delete', args=[failure.pk])
+        self.assertEqual(self.client.get(add_url).status_code, 403)
+        self.assertEqual(self.client.post(change_url, {'status': 'PASS'}).status_code, 403)
+        self.assertEqual(self.client.post(delete_url, {'post': 'yes'}).status_code, 403)
+
+
+class PublicationMigrationTests(TransactionTestCase):
+    def test_existing_questions_and_choices_are_preserved_and_published(self):
+        executor = MigrationExecutor(connection)
+        self.addCleanup(lambda: MigrationExecutor(connection).migrate(executor.loader.graph.leaf_nodes()))
+        before = [('questions', '0002_alter_choice_position')]
+        after = [('questions', '0003_question_is_published_questionverification')]
+        old_apps = executor.migrate(before).apps
+        old_question = old_apps.get_model('questions', 'Question')
+        old_choice = old_apps.get_model('questions', 'Choice')
+        single = old_question.objects.create(text='기존 단일 문제', explanation='기존 해설')
+        multiple = old_question.objects.create(text='기존 복수 문제', question_type='MULTIPLE')
+        choice = old_choice.objects.create(question=single, text='기존 정답', position=1, is_correct=True)
+
+        new_apps = MigrationExecutor(connection).migrate(after).apps
+        migrated_question = new_apps.get_model('questions', 'Question')
+        migrated_single = migrated_question.objects.get(pk=single.pk)
+        self.assertEqual(migrated_single.text, single.text)
+        self.assertEqual(migrated_single.explanation, single.explanation)
+        self.assertEqual(migrated_single.created_at, single.created_at)
+        self.assertEqual(migrated_single.choices.get(pk=choice.pk).text, choice.text)
+        self.assertEqual(migrated_question.objects.get(pk=multiple.pk).question_type, 'MULTIPLE')
+        self.assertCountEqual(
+            migrated_question.objects.filter(is_published=True).values_list('pk', flat=True),
+            [single.pk, multiple.pk],
+        )
+        self.assertFalse(migrated_question.objects.create(text='신규 문제').is_published)

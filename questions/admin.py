@@ -3,14 +3,17 @@ from django import forms
 from django.core.exceptions import ValidationError
 from django.forms.models import BaseInlineFormSet
 
-from .models import Choice, Question
+from .models import Choice, Question, QuestionVerification
 
 
 class QuestionAdminForm(forms.ModelForm):
     class Meta:
         model = Question
-        fields = ('text', 'question_type', 'explanation')
-        labels = {'text': '문제 내용', 'question_type': '문제 유형', 'explanation': '해설'}
+        fields = ('text', 'question_type', 'explanation', 'is_published')
+        labels = {
+            'text': '문제 내용', 'question_type': '문제 유형',
+            'explanation': '해설', 'is_published': '공개 여부',
+        }
 
 
 class ChoiceAdminForm(forms.ModelForm):
@@ -84,9 +87,9 @@ class ChoiceInline(admin.TabularInline):
 @admin.register(Question)
 class QuestionAdmin(admin.ModelAdmin):
     form = QuestionAdminForm
-    list_display = ('text', 'question_type', 'created_at')
+    list_display = ('text', 'question_type', 'created_at', 'is_published')
     search_fields = ('text',)
-    list_filter = ('question_type',)
+    list_filter = ('question_type', 'is_published')
     ordering = ('-created_at',)
     inlines = (ChoiceInline,)
 
@@ -94,3 +97,19 @@ class QuestionAdmin(admin.ModelAdmin):
         if obj is not None:
             return (*super().get_readonly_fields(request, obj), 'question_type')
         return super().get_readonly_fields(request, obj)
+
+
+@admin.register(QuestionVerification)
+class QuestionVerificationAdmin(admin.ModelAdmin):
+    list_display = ('question', 'status', 'verified_at')
+    list_filter = ('status',)
+    readonly_fields = ('question', 'status', 'failure_reason', 'verified_at')
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
